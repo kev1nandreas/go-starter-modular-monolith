@@ -1,0 +1,116 @@
+// CI/CD - Go Backend Deploy (sample, copy to "Jenkinsfile" to use it)
+// Jenkins runs on the same VPS and talks to the host Docker via docker.sock,
+// so no SSH step is needed.
+//
+// Setup:
+//   1. Copy this file to "Jenkinsfile" and replace every CHANGE_ME.
+//   2. Add a Jenkins credential:
+//        id: same as ENV_CRED_ID   type: Secret file   (content = .env)
+//   3. Create a Pipeline job from SCM, and a GitHub webhook to trigger it.
+//   4. Remove .github/workflows/deploy.yml, or both pipelines will deploy.
+//
+// Needs the Timestamper, GitHub and Workspace Cleanup (ws-cleanup) plugins.
+pipeline {
+  agent any
+
+  environment {
+    // Must be unique per app on the VPS. Keep it the same after the first deploy:
+    // named volumes are prefixed with it, so a new name starts with empty data.
+    COMPOSE_PROJECT_NAME = 'CHANGE_ME'
+    SERVICE              = 'backend'
+    ENV_CRED_ID          = 'CHANGE_ME-env'
+  }
+
+  options {
+    timestamps()
+    disableConcurrentBuilds()
+    buildDiscarder(logRotator(numToKeepStr: '10'))
+  }
+
+  triggers {
+    githubPush()
+  }
+
+  stages {
+    stage('Checkout') {
+      steps { checkout scm }
+    }
+
+    stage('Release') {
+      // only main (plain Pipeline job: BRANCH_NAME is unset, use GIT_BRANCH)
+      when {
+        anyOf {
+          expression { env.GIT_BRANCH == 'origin/main' || env.GIT_BRANCH == 'main' }
+          triggeredBy 'UserIdCause' // manual "Build Now" always deploys
+        }
+      }
+      stages {
+        // The running backend is not touched here. If the build fails, the
+        // pipeline stops and the old version stays online.
+        stage('Build') {
+          steps {
+            withCredentials([file(credentialsId: env.ENV_CRED_ID, variable: 'ENV_FILE')]) {
+              sh '''
+                set -e
+
+                # compose reads .env from project dir for ${VAR} interpolation.
+                # Deploy uses it too; it is removed in post.
+                cp "$ENV_FILE" .env
+
+                docker compose build $SERVICE
+              '''
+            }
+          }
+        }
+
+        stage('Deploy') {
+          steps {
+            sh '''
+              set -e
+
+              APP_NAME=$(grep -E '^APP_NAME=' .env | head -n1 | cut -d= -f2- | tr -d '"\\r')
+
+              # first run: create the dependencies only if their containers don't
+              # exist yet. Existing ones are never touched (keeps data, no recreate).
+              # Keep this list and the names in line with docker-compose.yml.
+              for svc in db mongo redis rabbitmq; do
+                case $svc in
+                  db)       NAME="dockerPostgres-$APP_NAME" ;;
+                  mongo)    NAME="dockerMongo-$APP_NAME" ;;
+                  redis)    NAME="dockerRedis-$APP_NAME" ;;
+                  rabbitmq) NAME="dockerRabbitMQ-$APP_NAME" ;;
+                esac
+                if [ -z "$(docker ps -aq -f "name=^${NAME}$")" ]; then
+                  echo "$NAME missing -> creating"
+                  docker compose up -d --no-recreate $svc
+                else
+                  echo "$NAME exists"
+                  docker start "$NAME" >/dev/null 2>&1 || true
+                fi
+              done
+
+              docker compose stop $SERVICE || true
+              docker rm -f "$APP_NAME" || true
+
+              # --no-build: use the image from the Build stage
+              # --no-deps: dependencies handled above, never recreated here
+              docker compose up -d --no-build --force-recreate --no-deps $SERVICE
+            '''
+          }
+        }
+      }
+    }
+  }
+
+  post {
+    always {
+      sh 'rm -f .env || true'
+      sh 'docker image prune -f || true'
+      sh 'docker builder prune -f || true'
+      // wipe workspace (checked-out code) after every build; needs ws-cleanup plugin
+      cleanWs(deleteDirs: true, disableDeferredWipeout: true)
+    }
+    success { echo 'Backend deployed' }
+    failure { echo 'Backend deploy failed' }
+  }
+}
