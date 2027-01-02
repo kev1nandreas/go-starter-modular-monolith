@@ -1,0 +1,40 @@
+# Version control and CI
+.git
+.gitignore
+.github
+.pre-commit-config.yaml
+
+# Secrets and local config
+.env
+.env.*
+
+# Generated inside the build by swag
+docs
+
+# Build output and local data
+bin
+tmp
+vendor
+.dbdata
+*.exe
+*.test
+*.out
+
+# Not needed to build the server
+scripts
+tests
+**/*_test.go
+.air.toml
+Makefile
+cleanup.sh
+*.md
+
+# Docker files
+Dockerfile
+.dockerignore
+docker-compose*.yml
+
+# Editor and OS files
+.idea
+.vscode
+**/.DS_Store

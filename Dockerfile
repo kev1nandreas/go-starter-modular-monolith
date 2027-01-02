@@ -1,43 +1,31 @@
-# Build stage
-FROM golang:1.26-bookworm AS builder
+# syntax=docker/dockerfile:1
+
+# Build stage. Keep the Go version in line with go.mod.
+FROM golang:1.26-alpine AS builder
 
 WORKDIR /app
 
-# Copy dependency files first for better layer caching
+# Prebuilt swag, so it isn't compiled on every build. Same version as go.mod.
+COPY --from=ghcr.io/swaggo/swag:v1.16.6 /bin/swag /usr/local/bin/swag
+
+# Dependencies are only downloaded again when go.mod or go.sum change
 COPY go.mod go.sum ./
 RUN go mod download
 
-# Install swag before copying source code (cache this layer)
-RUN go install github.com/swaggo/swag/cmd/swag@latest
-
-# Copy source code
 COPY . .
 
-# Generate swagger docs
-RUN swag init -g ./main.go -o ./docs
+# The build cache mount lets Go recompile only the packages that changed
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    swag init -g ./main.go -o ./docs \
+    && CGO_ENABLED=0 go build -trimpath -ldflags="-w -s" -o /server .
 
-# Build the application with optimizations
-RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo \
-    -ldflags="-w -s" \
-    -o bin/server main.go
-
-# Final stage - minimal runtime image
-FROM debian:bookworm-slim
-
-# Install only runtime dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+# Runtime stage: no shell or package manager. Includes CA certificates and
+# timezone data, and runs as a non-root user.
+FROM gcr.io/distroless/static-debian12:nonroot
 
 WORKDIR /app
 
-# Copy only the binary from builder
-COPY --from=builder /app/bin/server .
-COPY --from=builder /app/docs ./docs
-
-# Create non-root user for security
-RUN useradd -r -u 1001 appuser && chown -R appuser:appuser /app
-USER appuser
+COPY --from=builder /server ./server
 
 EXPOSE 8080
 
